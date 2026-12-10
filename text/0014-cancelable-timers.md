@@ -53,25 +53,25 @@ harder than calling `#sleep`.
 
 # Guide-level explanation
 
-Let's take a mutex with the ability to try to lock and give up after a certain
-timeout as an example.
+Consider a mutex with the ability to try to lock and give up after some time has
+passed.
 
 On failure to acquire the lock, the current fiber shall add itself into a
-waiting list (private to the mutex), and arm a timeout (aka cancelable timer).
-For reasons explained in the [Rationale section](#rationale) below, we need a
-cancellation token to safely cancel the timeout, and thus need to save both the
-current fiber and the cancellation token to the mutex' waiting list. The timer
-itself shall be handled by the event loop implementation (see the [Reference
+waiting list (private to the mutex), and arm a cancelable timer. For reasons
+explained in the [Rationale section](#rationale) below, we need a cancelation
+token to safely cancel the timeout, and thus need to save both the current fiber
+and the cancelation token to the mutex' waiting list. The timer itself shall be
+handled by the event loop implementation (see the [Reference
 section](#reference-level-explanation)).
 
 When the lock is released, the mutex shall try to wake a waiting fiber. We can't
-enqueue the fiber directly, because the timer may have expired and the event
-loop have already enqueued the fiber; we must prevent this situation to ensure
-that the fiber is only resumed once.
+enqueue the fiber directly, because the timer may have expired and the fiber
+already been enqueued. We must prevent this situation to ensure that the fiber
+is only resumed once.
 
 To solve this, we introduce a rule: the one that can cancel the timeout is the
-only one that can enqueue the fiber (it owns the fiber). Both the mutex and the
-event loop must try to cancel the timeout using the cancellation token (created
+one that must enqueue the fiber (it owns the fiber). Both the mutex and the
+event-loop must try to cancel the timeout using the cancelation token (created
 by the lock method). On success the mutex must enqueue the fiber, on failure it
 simply skips the fiber (another fiber or thread already enqueued it) and the
 mutex shall try to wake another waiting fiber instead.
@@ -86,13 +86,70 @@ or canceled) and act accordingly:
   method and shall try to acquire the lock again. On failure it would add itself
   back into the waiting list and arm another timeout for the remaining time.
 
-The [Reference](#reference-level-section) below contains an example
-implementation for such a cancelable mutex using the proposed API.
+The feature is actually split in two steps:
+
+1. concurrent cancelation-token resolution, aka decide who wins;
+2. timeouts, built on top of that resolution mechanism.
+
+## Cancelation-token resolution
+
+We introduce the `Fiber::CancelationToken` struct for wrapping the atomic value
+and to represent the cancelation token as an opaque type (you can't tamper with
+the value).
+
+We introduce a couple methods to create the cancelation token, and to resolve
+it:
+
+- `Fiber#arm_cancelation : Fiber::CancelationToken`
+
+  Sets the flag and increments the value of the atomic for a `fiber`.
+  Invalidates every previously created tokens.
+
+  Returns the cancelation token (aka the new atomic value) that the caller can
+  use to resolve who will resume the fiber.
+
+- `Fiber#try_cancel?(token : Fiber::CancelationToken) : Bool`
+
+  Tries to unset the flag of the atomic value for a `fiber`. It must fail if the
+  atomic value isn't `token` anymore (the flag has already been unset or the
+  value got incremented). Returns true if and only if the atomic value was
+  sucessfully updated, otherwise returns false.
+
+  On success, the caller must enqueue the fiber.
+  On failure, the caller musn't enqueue the fiber.
+
+The `Fiber::CancelationToken` also has a special `.unarmed` constructor to
+create an unarmed token that never resolves. It can be used to avoid a nilable
+token of 16 bytes when the struct only needs 4 bytes.
+
+## Cancelable timeouts
+
+We introduce the `Fiber::TimeoutResult` enum with two values: `CANCELED` and
+`EXPIRED`. We could return a `Bool` but then we'd be left wondering whether
+`true` means expired or canceled.
+
+We also introduce two variants of a timeout method:
+
+- `Fiber.timeout(duration : Time::Span, token : Fiber::CancelationToken) : Fiber::TimeoutResult`
+- `Fiber.timeout(deadline : Time::Instant, token : Fiber::CancelationToken) : Fiber::TimeoutResult`
+
+  Delegates to the event loop to suspend the calling fiber and eventually resume
+  it when the timeout expires if it hasn't been canceled already.
+
+  Returns `Fiber::TimeoutToken::CANCELED` if the timeout was canceled.
+  Returns `Fiber::TimeoutToken::EXPIRED` if the timeout expired.
+
+  All the details to add, trigger and remove the timer are fully delegated to
+  the event-loop implementation.
+
+  The two variants use different time: one takes a `duration`, that is how long
+  to wait since the monotonic now, the other waits until `deadline`, an absolute
+  monotonic time, is reached.
 
 
 # Rationale
 
-The complexity of a cancelable timer over a simple sleep is that the cancellation
+The complexity of a cancelable timer over a simple sleep is that the cancelation
 leads to synchronization issues. For example, multiple threads may try to cancel
 a timeout at the same time while another thread is trying to process the expired
 timer, and only one of these shall resume the fiber. We also need to report
@@ -113,12 +170,12 @@ the value using compare-and-set (CAS). If the atomic value didn't change, the
 CAS succeeds, and the timeout is succesfully resolved. Other attempts will fail
 because the value changed, so even if the timeout is set again, the value will
 have been incremented and the CAS will always fail. Albeit, the counter will
-eventually wrap, but after so many iterations that it's impossible to hit the
-ABA issue in practice. For example, an UInt32 word with a 1 bit flag would need
-2,147,483,648 iterations!
+eventually wrap, but after so many iterations that we shouldn't hit the ABA
+issue in practice. For example, an UInt32 word with a 1 bit flag would need
+2,147,483,648 iterations.
 
 The counterpart is that every waiter and timer event must know the current
-atomic value (thereafter called `cancellation token`) to be able to resolve the
+atomic value (thereafter called `cancelation token`) to be able to resolve the
 timeout. I believe this is an acceptable trade off.
 
 > [!NOTE]
@@ -154,145 +211,30 @@ operation:
 
 # Reference-level explanation
 
-## Public API (`Fiber`)
+The `Fiber` object holds the atomic value as an instance variable. The rest of
+the implementation is a per the [Rationale section](#rationale) and the [Guide
+section](#guide-level-explanation)
 
-We introduce an enum: `Fiber::TimeoutResult` with two values: `CANCELED` and
-`EXPIRED`. We could return a `Bool` but then we'd be left wondering whether
-`true` means expired or canceled.
+Each `Crystal::EventLoop` implementation must implement one method:
 
-We introduce a `Fiber::CancellationToken` struct for wrapping the atomic value
-and to represent the cancellation token as a fully opaque type (you can't
-inadvertently tamper with the value).
+- `Crystal::EventLoop#timeout(deadline : Time::Instant, token : Fiber::CancelationToken) : Bool`
 
-The public API can do with a few methods:
-
-- `Fiber.sleep(duration : Time::Span, & : Fiber::CancellationToken ->) : Fiber::TimeoutResult`
-- `Fiber.sleep(*, until : Time::Span, & : Fiber::CancellationToken ->) : Fiber::TimeoutResult`
-
-  Sets the flag and increments the value of the atomic. Yields the cancellation
-  token (aka the new atomic value) so the caller can record it (the block is a
-  called-before-suspend callback), then delegates to the event loop to suspend
-  the calling fiber and eventually resume it when the timeout expires, if it
-  hasn't been canceled already.
-
-  Returns `Fiber::TimeoutToken::CANCELED` if the timeout was canceled.
-  Returns `Fiber::TimeoutToken::EXPIRED` if the timeout expired.
-
-  All the details to add, trigger and remove the timer are fully delegated to
-  the event loop implementations.
-
-  The two variants use different time: the first variant takes a `duration` (how
-  long to wait since the monotonic now) while the second one waits `until` an
-  absolute monotonic time.
-
-- `Fiber#cancel_suspension?(token : Fiber::CancellationToken) : Bool`
-
-  Tries to unset the flag of the timeout atomic value for `fiber`. It must fail
-  if the atomic value isn't `token` anymore (the flag has already been unset or
-  the value got incremented). Returns true if and only if the atomic value was
-  sucessfully updated, otherwise returns false.
-
-  On success, the caller must enqueue the fiber. On failure, the caller musn't.
-
-> [!NOTE]
-> `::sleep(time)` can merely call `Fiber.sleep(time) { }`, discarding the
-> cancellation token so the timer always expires.
-
-## Internal API
-
-The `Fiber` object holds the atomic value as an instance variable.
-
-Each `Crystal::EventLoop` implement must implement one method:
-
-- `Crystal::EventLoop#sleep(time : Time::Span, token : Fiber::CancellationToken) : Bool`
-
-  The event loop shall suspend the current fiber until the absolute `time` (as
-  per the monotonic clock) is reached. It returns `true` if the timeout expired,
-  and `false` otherwise.
+  The event loop shall suspend the current fiber until the absolute `deadline`
+  (as per the monotonic clock) is reached. It returns `true` if the timeout
+  expired, and `false` otherwise.
 
   When processing the timer event, the event loop must resolve the timeout by
-  calling `fiber.cancel_suspension?(token)`. In theory it should only enqueue
-  the fiber iff it returned true and skip the fiber otherwise. In practice,
-  there might a race condition (the timer is canceled while the event loop is
-  processing the timer) so the event loop is free behave as it requires as long
-  as it can guarantee that the fiber will only ever be resumed once.
-
-> [!NOTE]
-> We could cancel the timer event sooner, but that would require a method on
-> `Fiber` to cancel the timeout, another method on every event loop to cancel
-> the timer, and the event loops would have to memorize the timer event for
-> every fiber in a timeout, for example using a hashmap.
->
-> By delaying the timer cancellation to when the fiber is resumed, we can avoid
-> all that, at the expense of keeping the timer event a bit longer than
-> necessary in the timers' data structure, yet still remove it before it goes
-> out of scope.
-
-## Example
-
-Following is an example implementation of how the mutex lock and unlock methods
-from the [Guide section](#guide-level-explanation) could be implemented:
-
-```crystal
-class CancelableMutex
-  # Tries to acquire the lock. Returns true if the lock was acquired. Returns
-  # false if the lock couldn't be acquired before *timeout* is reached.
-  def lock?(timeout : Time::Span) : Bool
-    expires_at = Time.monotonic + timeout
-
-    loop do
-      if lock_impl?
-        # done: lock acquired
-        return true
-      end
-
-      # 1. arm the timeout
-      result = Fiber.sleep(until: expires_at) do |token|
-        # 2. save the fiber and the cancellation token
-        enqueue_waiter(Fiber.current, token)
-
-        # 3. the fiber will be suspended...
-      end
-
-      # 4. the fiber has resumed
-
-      if result.expired?
-        # 5. dequeue the waiter
-        dequeue_waiter
-
-        # done: timeout
-        return false
-      end
-
-      # try again
-    end
-  end
-
-  # Releases the lock.
-  def unlock : Nil
-    unlock_impl
-
-    while waiter = dequeue_waiter?
-      fiber, token = waiter
-
-      if fiber.cancel_suspension?(token)
-        # we canceled the timer: enqueue the fiber
-        fiber.enqueue
-
-        # done
-        break
-      end
-
-      # try the next waiting fiber
-    end
-  end
-end
-```
+  calling `fiber.try_cancel?(token)`. In theory it should only enqueue the fiber
+  iff it returned true and skip the fiber otherwise. In practice, there might a
+  race condition (the timer is canceled while the event loop is processing the
+  timer) so the event loop is free to behave as it requires as long it
+  guarantees that the fiber will only ever be resumed once.
 
 
 # Drawbacks
 
-None that I can think of.
+N/A
+
 
 # Alternatives
 
@@ -302,22 +244,12 @@ after some duration. A select action could merely wait on this. Yet, such an
 delayed channel might be implementable on top of the timeout feature presented
 here. It actually feels more like a potential evolution for `select`.
 
-An alternative to the `Fiber.sleep(duration, &)` method would be to have
-multiple methods instead (see below for an example). The control-flow might be
-easier to grasp, though it might not be better in practice since it requires
-multiple steps instead of a single method with a called-before-suspend block.
-
-```crystal
-token = Fiber.new_cancellation_token
-# record the current fiber and the cancellation token
-sleep(duration, token)
-```
-
-Instead of `Fiber#cancel_suspension?` we could have `CancellationToken` keep the
-fiber reference in addition to the cancellation token, and have a `#resolve?`
+Instead of `Fiber#try_cancel?` we could have `CancelationToken` keep the
+fiber reference in addition to the cancelation token, and have a `#resolve?`
 method to resolve the token. That would be more OOP and maybe allow  more
 evolutions, but it would also make the token larger (pointer + u32 + padding) in
 addition to duplicate the fiber reference that is likely to be already kept.
+
 
 # Prior art
 
@@ -328,24 +260,31 @@ on POSIX) or indirectly through synchronization primitives (for example
 
 # Unresolved questions
 
-N/A
+With an UInt32 atomic, creating a cancelation token every microsecond will loop
+after 35 minutes and 47 seconds. I'm not sure it will be an issue in practice
+since only the fiber itself shall arm the timer, timers shall resolve before
+the fiber is resumed, and the fiber shall do some cleanup on resume.
 
 
 # Future possibilities
 
 As a low level feature, we can use it to add timeouts a bit anywhere they'd make
 sense. For example implement alternative methods that could timeout in every
-synchronization primitive (`Mutex`, `WaitGroup`, ...), including those in the
-[sync shard].
+synchronization primitive (`Sync::Mutex`, `WaitGroup`, ...).
 
-We might be able to use it in the IOCP event loop where we currently need to
-sleep and yield in a specific timeout case, as well as other event loops for IO
-timeouts (to be verified), as well as for the select action timeout that
-currently relies on a custom solution.
+The cancelation from multiple fibers and the timeout features will allow to
+replace the custom timeout behavior for `select` expressions that requires many
+allocations, shared data on `Fiber` and a specifc timeout behavior on every
+event-loop implementation.
+
+The I/O timeouts in the IOCP and Polling events loops (epoll, kqueue) can be
+refactored to use the timeout feature, further simplifying these event-loops.
+
+The current IOCP timeout feature is actually buggy in parallel environments, and
+could be replaced with the new generic timeout feature.
 
 [RFC 0007]: https://github.com/crystal-lang/rfcs/pull/7
 [RFC 0012]: https://github.com/crystal-lang/rfcs/pull/12
 [`sleep(time)`]: https://crystal-lang.org/api/1.17.1/toplevel.html#sleep(time:Time::Span):Nil-class-method
 [timer_create(2)]: https://www.man7.org/linux/man-pages/man2/timer_create.2.html
 [pthread_cond_timedwait(3)]: https://www.man7.org/linux/man-pages/man3/pthread_cond_timedwait.3p.html
-[sync shard]: https://github.com/ysbaddaden/sync
