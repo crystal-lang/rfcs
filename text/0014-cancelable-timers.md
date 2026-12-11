@@ -227,11 +227,11 @@ section](#guide-level-explanation).
 
 Each `Crystal::EventLoop` implementation must implement one method:
 
-- `Crystal::EventLoop#timeout(deadline : Time::Instant, token : Fiber::CancelationToken) : Fiber::TimeoutResult`
+- `Crystal::EventLoop#timeout(deadline : Time::Instant, token : Fiber::CancelationToken) : Bool`
 
   The event loop shall suspend the current fiber until the absolute `deadline`
-  (as per the monotonic clock) is reached, in which case it returns `EXPIRED`.
-  If it was interrupted before the deadline is reached, it returns `CANCELED`.
+  (as per the monotonic clock) is reached, in which case it returns `true`.
+  If it was interrupted before the deadline is reached, it returns `false`.
 
   When processing the timer event, the event loop must resolve the timeout by
   calling `fiber.try_cancel?(token)`. In theory it should only enqueue the fiber
