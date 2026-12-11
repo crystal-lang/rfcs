@@ -2,7 +2,7 @@
 Feature Name: cancelable-timers
 Start Date: 2025-08-02
 RFC PR: "https://github.com/crystal-lang/rfcs/pull/14"
-PoC PR: "https://github.com/crystal-lang/crystal/pull/18022"
+Implementation PR: "https://github.com/crystal-lang/crystal/pull/18022"
 Issue: N/A
 ---
 
@@ -136,8 +136,8 @@ We also introduce two variants of a timeout method:
   Delegates to the event loop to suspend the calling fiber and eventually resume
   it when the timeout expires if it hasn't been canceled already.
 
-  Returns `Fiber::TimeoutToken::CANCELED` if the timeout was canceled.
-  Returns `Fiber::TimeoutToken::EXPIRED` if the timeout expired.
+  Returns `CANCELED` if the timeout was canceled.
+  Returns `EXPIRED` if the timeout expired.
 
   All the details to add, trigger and remove the timer are fully delegated to
   the event-loop implementation.
@@ -146,6 +146,15 @@ We also introduce two variants of a timeout method:
   to wait since the monotonic now, the other waits until `deadline`, an absolute
   monotonic time, is reached.
 
+  If the `duration` is negative or `deadline` is already in the past, then the
+  timeout acts as `Fiber.timeout(0.seconds)`: it enters the event-loop, the
+  fiber might yield, and the cancelation `token` is resolved normally.
+
+  Passing an unarmed cancelation `token` is invalid and raises an `ArgumentError`.
+
+  The cancelation `token` may be resolved in parallel to the call to
+  `Fiber.timeout`. The only impact is that the token may already be resolved and
+  the timer won't expire, and the method operates normally.
 
 # Rationale
 
@@ -172,7 +181,8 @@ because the value changed, so even if the timeout is set again, the value will
 have been incremented and the CAS will always fail. Albeit, the counter will
 eventually wrap, but after so many iterations that we shouldn't hit the ABA
 issue in practice. For example, an UInt32 word with a 1 bit flag would need
-2,147,483,648 iterations.
+2,147,483,648 iterations. See [Unresolved questions](#unresoled-questions) for
+more details.
 
 The counterpart is that every waiter and timer event must know the current
 atomic value (thereafter called `cancelation token`) to be able to resolve the
@@ -212,23 +222,23 @@ operation:
 # Reference-level explanation
 
 The `Fiber` object holds the atomic value as an instance variable. The rest of
-the implementation is a per the [Rationale section](#rationale) and the [Guide
-section](#guide-level-explanation)
+the implementation follows the [Rationale section](#rationale) and the [Guide
+section](#guide-level-explanation).
 
 Each `Crystal::EventLoop` implementation must implement one method:
 
-- `Crystal::EventLoop#timeout(deadline : Time::Instant, token : Fiber::CancelationToken) : Bool`
+- `Crystal::EventLoop#timeout(deadline : Time::Instant, token : Fiber::CancelationToken) : Fiber::TimeoutResult`
 
   The event loop shall suspend the current fiber until the absolute `deadline`
-  (as per the monotonic clock) is reached. It returns `true` if the timeout
-  expired, and `false` otherwise.
+  (as per the monotonic clock) is reached, in which case it returns `EXPIRED`.
+  If it was interrupted before the deadline is reached, it returns `CANCELED`.
 
   When processing the timer event, the event loop must resolve the timeout by
   calling `fiber.try_cancel?(token)`. In theory it should only enqueue the fiber
   iff it returned true and skip the fiber otherwise. In practice, there might a
   race condition (the timer is canceled while the event loop is processing the
-  timer) so the event loop is free to behave as it requires as long it
-  guarantees that the fiber will only ever be resumed once.
+  timer) so the event loop is free to behave as it requires, but it must
+  guarantee that the method will only return once.
 
 
 # Drawbacks
